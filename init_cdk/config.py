@@ -44,12 +44,6 @@ WARM_PATHS = ["/", "/assets/style.css", "/assets/sample-1mb.bin"]
 # Cache settings used when the origin does not send its own Cache-Control.
 FALLBACK_CACHE_TTL = "10m"
 
-# GitHub repo ("owner/name") allowed to deploy from its main branch. None = no GitHub deploys.
-# Kept here (not only on the command line) so a later deploy does not delete the role.
-GITHUB_REPO = None
-# If the AWS account already has a GitHub OIDC provider, put its ARN here.
-GITHUB_OIDC_PROVIDER_ARN = None
-
 # Requests per second allowed per visitor IP at an edge (with a short burst on top).
 # Stops one client from forcing endless origin fetches.
 EDGE_RATE_LIMIT_PER_SECOND = 20

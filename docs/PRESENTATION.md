@@ -23,8 +23,6 @@ with a shield in front of the origin, automatic failover, and one-command deploy
 7. **Security.** `curl -I http://ORIGIN-ADDRESS/` returns 403: nobody can skip the CDN.
    `curl -I "http://EDGE/?x=123"` still returns HIT: junk query strings cannot force misses.
 
-No AWS account on the day? `python local/demo.py` runs the same thing on a laptop.
-
 ## Why EC2 and not S3?
 
 - **S3 stores files; it cannot run logic.** A CDN's interesting parts are behaviour: deciding what to
@@ -48,18 +46,19 @@ No AWS account on the day? `python local/demo.py` runs the same thing on a lapto
 - **Servers configure themselves.** Each server's boot script installs nginx, fetches its secrets
   from Secrets Manager and writes its own configuration. No SSH; port 22 is never opened. The team
   manages servers through Systems Manager.
-- **Checked on every pull request.** GitHub Actions builds the templates, runs the checks, and runs
-  the whole CDN in Docker using the same boot scripts.
-- **Deploy on merge (ready, opt-in).** A GitHub workflow deploys `main` using a short-lived role
-  (OpenID Connect), so no AWS keys are stored in GitHub.
+- **Checked on every pull request.** GitHub Actions builds the templates and runs the checks.
+- **Next step:** deploy automatically on every merge, with GitHub signing in to AWS through a
+  short-lived role (OpenID Connect) so no AWS keys are stored in GitHub.
 
-## IAM: who can deploy or change the stack
+## IAM: do we need roles for who can deploy or modify the stack?
 
-- Three groups: `CdnDeployers` (deploy, only through CDK's roles), `CdnOperators` (run demo
-  commands, terminate origin servers only), `CdnViewers` (read only).
-- Each server has its own role with exactly two permissions: be managed by Systems Manager, and read
-  the one or two secrets it needs.
-- GitHub's deploy role only trusts the `main` branch of one repository.
+- **For the servers, yes, and we have them.** Each server has its own role with exactly two
+  permissions: be managed by Systems Manager (so nobody needs SSH), and read the one or two secrets
+  it needs. Nothing else.
+- **For people, not for a class project.** CDK deploys through roles it creates when a region is
+  set up, and anyone allowed to use those can change everything, so a separate "deployer" role adds
+  little. A real team would use a dedicated AWS account, give deployers access to the CDK roles
+  only, and give everyone else read-only access.
 
 ## Questions we expect
 

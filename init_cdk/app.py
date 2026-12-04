@@ -9,14 +9,13 @@ import os
 from aws_cdk import App, Environment, Tags
 
 import config
-from components import AccessStack, CacheNodeStack, ClientStack, OriginStack
+from components import CacheNodeStack, ClientStack, OriginStack
 
 
 def build_app(app: App) -> App:
     # The CDK CLI sets this from your AWS credentials. Without credentials (CI
-    # checks, local tests) a placeholder lets the templates build; a real
-    # deploy always has credentials, so the placeholder never reaches AWS.
-    account = os.getenv("CDK_DEFAULT_ACCOUNT") or "000000000000"
+    # checks, local tests) it stays unset and the templates still build.
+    account = os.getenv("CDK_DEFAULT_ACCOUNT")
 
     def env(region: str) -> Environment:
         return Environment(account=account, region=region)
@@ -82,15 +81,6 @@ def build_app(app: App) -> App:
             env=env(config.CLIENT_REGION),
         )
 
-    AccessStack(
-        app,
-        "Access",
-        project_tag=config.PROJECT_TAG,
-        regions=sorted({config.ORIGIN_REGION, config.CLIENT_REGION, *(e.region for e in config.EDGES)}),
-        github_repo=app.node.try_get_context("github_repo") or config.GITHUB_REPO,
-        github_oidc_provider_arn=config.GITHUB_OIDC_PROVIDER_ARN,
-        env=env(config.ORIGIN_REGION),
-    )
     return app
 
 
