@@ -1,7 +1,8 @@
 # Deploys the CDN to AWS when main changes, or from the Actions tab ("Run workflow").
 #
 # Off until you opt in. One-time setup:
-#   1. From a laptop: python tools/cdn_ops.py deploy --github-repo OWNER/REPO
+#   1. Set GITHUB_REPO = "OWNER/REPO" in init_cdk/config.py, then from a laptop:
+#      python tools/cdn_ops.py deploy
 #      (bootstraps every region and creates a role GitHub may use; no AWS keys
 #      are stored in GitHub)
 #   2. Copy the GitHubDeployRoleArn output into a repository variable named
@@ -61,7 +62,7 @@ jobs:
         run: python -m pytest -m "not docker"
 
       - name: Deploy every stack
-        run: cdk deploy --all --require-approval never -c github_repo=${{ github.repository }}
+        run: cdk deploy --all --require-approval never
 
       - name: Show the addresses
         run: python tools/cdn_ops.py urls

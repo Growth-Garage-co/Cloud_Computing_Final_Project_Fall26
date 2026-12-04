@@ -46,13 +46,16 @@ WARM_SCRIPT = r"""#!/bin/bash
 #   --wait  keep retrying for up to 10 minutes (used at boot, while the
 #           upstream may still be starting)
 set -u
+# The shield only answers our own nodes, so the warmer proves it is one.
+auth=()
+[ -r /etc/cdn/origin-verify ] && auth=(-H "X-Origin-Verify: $(cat /etc/cdn/origin-verify)")
 attempts=1
 [ "${1:-}" = "--wait" ] && attempts=60
 for ((i = 1; i <= attempts; i++)); do
   failed=0
   while read -r path; do
     [ -z "$path" ] && continue
-    code=$(curl -s -o /dev/null -m 20 -w '%{http_code}' "http://127.0.0.1$path")
+    code=$(curl -s -o /dev/null -m 20 -w '%{http_code}' "${auth[@]}" "http://127.0.0.1$path")
     echo "warm $path -> $code"
     [ "$code" = "200" ] || failed=1
   done < /etc/cdn/warm-paths.txt
@@ -84,6 +87,7 @@ def origin_user_data(secret_region: str, origin_verify_secret: str) -> ec2.UserD
         # 1 MB file so download time differences are easy to see in the demo
         "head -c 1048576 /dev/zero | tr '\\0' 'x' > /usr/share/nginx/html/assets/sample-1mb.bin",
         'sed -i "s|__ORIGIN_VERIFY__|$ORIGIN_VERIFY|g; s|__INSTANCE_ID__|$INSTANCE_ID|g" /etc/nginx/nginx.conf',
+        "chmod 600 /etc/nginx/nginx.conf",
         'sed -i "s|__INSTANCE_ID__|$INSTANCE_ID|g; s|__AZ__|$AZ|g" /usr/share/nginx/html/index.html',
         "nginx -t",
         "systemctl enable --now nginx",
@@ -109,7 +113,9 @@ def cache_node_user_data(
         'sed -i "s|__ORIGIN_VERIFY__|$ORIGIN_VERIFY|g; s|__BYPASS_KEY__|$BYPASS_KEY|g; '
         's|__RESOLVER__|$RESOLVER|g" /etc/nginx/nginx.conf',
         f"mkdir -p {nginx_conf.CACHE_DIR} && chown nginx:nginx {nginx_conf.CACHE_DIR}",
+        "chmod 600 /etc/nginx/nginx.conf",
         "mkdir -p /etc/cdn",
+        '(umask 077; printf "%s" "$ORIGIN_VERIFY" > /etc/cdn/origin-verify)',
         _heredoc("/etc/cdn/warm-paths.txt", "\n".join(warm_paths)),
         _heredoc("/usr/local/bin/cdn-warm", WARM_SCRIPT),
         "chmod +x /usr/local/bin/cdn-warm",

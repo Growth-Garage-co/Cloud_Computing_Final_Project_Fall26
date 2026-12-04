@@ -73,13 +73,13 @@ http {"""
 
         location /assets/ {
             if ($from_cdn = 0) { return 403; }
-            add_header Cache-Control "public, max-age=86400" always;
+            add_header Cache-Control "public, max-age=86400";  # 2xx/3xx only: a 404 must not be cached for a day
             add_header X-Origin-Instance "__INSTANCE_ID__" always;
         }
 
         location / {
             if ($from_cdn = 0) { return 403; }
-            add_header Cache-Control "public, max-age=300" always;
+            add_header Cache-Control "public, max-age=300";
             add_header X-Origin-Instance "__INSTANCE_ID__" always;
             try_files $uri $uri/ =404;
         }
@@ -171,9 +171,9 @@ http {"""
 
     proxy_cache_path {CACHE_DIR} levels=1:2 keys_zone=cdn_cache:10m max_size=1g inactive=60m use_temp_path=off;
 
-    # Cache key is the path only. Query strings are dropped both from the key
-    # and from the request to the origin, so "/?x=1", "/?x=2", ... cannot be
-    # used to force endless cache misses (cache busting).
+    # Query strings are dropped from the request to the origin, and the cache
+    # key is nginx's cleaned-up path ($uri: decoded, "//" and "/./" merged), so
+    # neither "/?x=1", "/?x=2", ... nor "/%69ndex.html" can force extra misses.
     map $request_uri $path_only {{
         "~^(?<p>[^?]*)" $p;
     }}
@@ -214,7 +214,7 @@ http {"""
             proxy_read_timeout    15s;
 
             proxy_cache            cdn_cache;
-            proxy_cache_key        $path_only;
+            proxy_cache_key        $uri;
             proxy_cache_valid      200 301 302 {s.fallback_ttl};
             proxy_cache_valid      404 1m;
             proxy_cache_lock       on;
@@ -233,8 +233,9 @@ http {"""
 
 
 def cache_file_path(path: str) -> str:
-    """Where nginx stores the cached copy of `path` (levels=1:2, key = path)."""
+    """Where nginx stores the cached copy of `path` (levels=1:2, key = path without query)."""
     import hashlib
 
+    path = path.split("?", 1)[0]
     digest = hashlib.md5(path.encode()).hexdigest()
     return f"{CACHE_DIR}/{digest[-1]}/{digest[-3:-1]}/{digest}"

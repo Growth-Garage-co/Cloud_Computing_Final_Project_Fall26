@@ -69,7 +69,7 @@ def local_cdn():
     compose("up", "-d", "--build")
     try:
         deadline = time.time() + 180
-        for service in ("edge-west", "edge-tokyo"):
+        for service in ("shield", "edge-west", "edge-tokyo"):
             while "warm complete" not in in_container(service, "cat /var/log/cdn-warm.log 2>/dev/null || true"):
                 if time.time() > deadline:
                     pytest.fail(f"{service} never finished warming:\n{compose('logs').stdout[-3000:]}")
@@ -99,6 +99,19 @@ def test_query_strings_cannot_force_cache_misses():
     for _ in range(3):
         status, headers, _, _ = get(WEST, f"/?bust={uuid.uuid4()}")
         assert (status, headers["X-Cache-Status"]) == (200, "HIT")
+
+
+def test_other_spellings_of_a_path_share_one_cache_entry():
+    get(WEST, "/assets/style.css")
+    for spelling in ("/assets//style.css", "/assets/./style.css", "/assets/%73tyle.css"):
+        status, headers, _, _ = get(WEST, spelling)
+        assert (status, headers["X-Cache-Status"]) == (200, "HIT"), spelling
+
+
+def test_missing_files_are_not_cached_for_long():
+    status, headers, _, _ = get(WEST, f"/assets/missing-{uuid.uuid4()}.css")
+    assert status == 404
+    assert "86400" not in (headers.get("Cache-Control") or "")
 
 
 def test_forcing_a_miss_needs_the_secret_key():

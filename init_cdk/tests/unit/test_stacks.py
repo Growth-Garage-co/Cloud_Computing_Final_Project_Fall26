@@ -68,6 +68,13 @@ def test_every_server_requires_imdsv2(assembly):
         assert text.count('"HttpTokens": "required"') >= 1, stack
 
 
+def test_github_can_deploy_from_main_with_old_and_new_token_formats():
+    tpl = build_app(App(context={"github_repo": "acme/cdn"})).synth().get_stack_by_name("Access").template
+    trust = json.dumps([r["Properties"]["AssumeRolePolicyDocument"] for r in tpl["Resources"].values() if r["Type"] == "AWS::IAM::Role"])
+    assert "repo:acme/cdn:ref:refs/heads/main" in trust
+    assert "repo:acme@*/cdn@*:ref:refs/heads/main" in trust  # repos created after 15 July 2026
+
+
 def test_edges_go_to_the_load_balancer_when_the_shield_is_off(monkeypatch):
     monkeypatch.setattr(config, "SHIELD_ENABLED", False)
     tpl = build_app(App()).synth().get_stack_by_name("WestEdge").template

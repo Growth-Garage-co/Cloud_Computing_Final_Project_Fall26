@@ -105,6 +105,13 @@ def cmd_bypass_key(_args) -> None:
     print(secret_value(origin_outputs()["CacheBypassKeyName"]))
 
 
+def checked_path(path: str) -> str:
+    """Only plain site paths like /assets/style.css: never a host, scheme or query."""
+    if not path.startswith("/") or path.startswith("//") or any(c in path for c in "@#?\\ \t\n"):
+        sys.exit(f"--path must be a plain path starting with /, got {path!r}")
+    return path
+
+
 def purge_command(path: str | None) -> str:
     if path:
         return f"rm -fv {shlex.quote(cache_file_path(path))}"
@@ -112,19 +119,30 @@ def purge_command(path: str | None) -> str:
 
 
 def cmd_purge(args) -> None:
-    command = purge_command(args.path)
+    command = purge_command(checked_path(args.path) if args.path else None)
+    failed = []
     for stack, region in cache_stacks():
         status, out = run_ssm(region, outputs(stack, region)["InstanceId"], [command])
         print(f"{stack:12} {status:10} {out or ''}")
+        if status != "Success":
+            failed.append(stack)
+    if failed:
+        sys.exit(f"purge failed on {', '.join(failed)}")
 
 
 def cmd_warm(_args) -> None:
+    failed = []
     for stack, region in cache_stacks():  # shield first, so edges warm from a warm shield
         status, out = run_ssm(region, outputs(stack, region)["InstanceId"], ["/usr/local/bin/cdn-warm"])
         print(f"== {stack} ({status})\n{out}")
+        if status != "Success":
+            failed.append(stack)
+    if failed:
+        sys.exit(f"warm failed on {', '.join(failed)}")
 
 
 def bench_targets(path: str) -> list[tuple[str, str]]:
+    path = checked_path(path)
     targets = [("Origin direct (no CDN)", origin_outputs()["OriginUrl"] + path)]
     for e in config.EDGES:
         targets.append((f"{e.label} edge", outputs(e.stack_id, e.region)["Url"] + path))
@@ -159,14 +177,15 @@ def cmd_bench(args) -> None:
         sys.exit("config.CLIENT_ENABLED is False; use --local")
     client = outputs("BenchmarkClient", config.CLIENT_REGION)["InstanceId"]
     # The client reads the secret itself, so it never appears in SSM command history.
-    secret_file = "/tmp/cdn-origin-verify"
-    script = " ".join(shlex.quote(a) for a in benchmark_args(targets, secret_file, args.runs))
+    script = " ".join(shlex.quote(a) for a in benchmark_args(targets, "SECRET_FILE_PLACEHOLDER", args.runs))
+    script = script.replace("SECRET_FILE_PLACEHOLDER", "'\"$SECRET_FILE\"'")
     commands = [
-        "umask 077",
+        "set -e",
+        "SECRET_FILE=$(mktemp)",
+        'trap \'rm -f "$SECRET_FILE"\' EXIT',
         f"aws secretsmanager get-secret-value --region {config.ORIGIN_REGION} "
-        f"--secret-id {shlex.quote(o['OriginVerifySecretName'])} --query SecretString --output text > {secret_file}",
-        f"python3 /opt/cdn/benchmark.py {script}; rc=$?",
-        f"rm -f {secret_file}; exit $rc",
+        f"--secret-id {shlex.quote(o['OriginVerifySecretName'])} --query SecretString --output text > \"$SECRET_FILE\"",
+        f"python3 /opt/cdn/benchmark.py {script}",
     ]
     print(f"Running {args.runs} requests per target from the client in {config.CLIENT_REGION}, path {args.path}\n")
     status, out = run_ssm(config.CLIENT_REGION, client, commands, timeout=600)
@@ -175,21 +194,21 @@ def cmd_bench(args) -> None:
         sys.exit(f"benchmark {status}")
 
 
+def healthy_origins(target_group_arn: str) -> list[str]:
+    elb = boto3.client("elbv2", region_name=config.ORIGIN_REGION)
+    health = elb.describe_target_health(TargetGroupArn=target_group_arn)["TargetHealthDescriptions"]
+    return [t["Target"]["Id"] for t in health if t["TargetHealth"]["State"] == "healthy"]
+
+
 def cmd_failover_demo(args) -> None:
     o = origin_outputs()
     secret = secret_value(o["OriginVerifySecretName"])
     ec2 = boto3.client("ec2", region_name=config.ORIGIN_REGION)
-    reservations = ec2.describe_instances(
-        Filters=[
-            {"Name": "tag:CdnProject", "Values": [config.PROJECT_TAG]},
-            {"Name": "tag:CdnRole", "Values": ["origin"]},
-            {"Name": "instance-state-name", "Values": ["running"]},
-        ]
-    )["Reservations"]
-    instances = [i["InstanceId"] for r in reservations for i in r["Instances"]]
-    if len(instances) < 2:
-        sys.exit(f"Need 2 running origin servers for the demo, found {instances}")
-    victim = instances[0]
+    healthy = healthy_origins(o["OriginTargetGroupArn"])
+    if len(healthy) < 2:
+        sys.exit(f"Need 2 healthy origin servers behind the load balancer, found {healthy}. Wait and retry.")
+    victim = healthy[0]
+    failures = 0
     url = o["OriginUrl"] + "/api/now"
     print(f"Polling {url} every second. Terminating {victim} after 5 seconds.\n")
     start = time.time()
@@ -206,9 +225,19 @@ def cmd_failover_demo(args) -> None:
                 body = json.loads(resp.read())
                 print(f"{elapsed:5.1f}s  {resp.status}  served by {body['origin_instance']}")
         except (urllib.error.URLError, TimeoutError) as e:
+            failures += 1
             print(f"{elapsed:5.1f}s  FAILED  {e}")
         time.sleep(1)
-    print("\nThe auto scaling group starts a replacement within a few minutes; `urls` still works meanwhile.")
+    print(f"\n{failures} failed requests while one origin server was killed.")
+    print("Waiting for the auto scaling group to bring back a second healthy server (up to 8 minutes)...")
+    deadline = time.time() + 480
+    while time.time() < deadline:
+        healthy = healthy_origins(o["OriginTargetGroupArn"])
+        if len(healthy) >= config.ORIGIN_INSTANCE_COUNT:
+            print(f"Recovered: {len(healthy)} healthy origin servers {healthy}")
+            return
+        time.sleep(15)
+    sys.exit("No replacement became healthy in 8 minutes; check the Origin stack in the EC2 console.")
 
 
 def regions() -> list[str]:
@@ -223,13 +252,41 @@ def cdk(*args: str) -> None:
     subprocess.run(["cdk", *args], cwd=ROOT, check=True)
 
 
-def cmd_deploy(args) -> None:
+def wait_until_ready(timeout: int = 900) -> None:
+    """CloudFormation finishing does not mean nginx is up: wait for real answers."""
+    o = origin_outputs()
+    edges = [(e.label, outputs(e.stack_id, e.region)["Url"] + "/") for e in config.EDGES]
+    print("\nWaiting for the servers to install nginx and answer through every edge...")
+    deadline = time.time() + timeout
+    pending = dict(edges)
+    origins_ok = False
+    while time.time() < deadline:
+        if not origins_ok:
+            origins_ok = len(healthy_origins(o["OriginTargetGroupArn"])) >= config.ORIGIN_INSTANCE_COUNT
+        for label, url in list(pending.items()):
+            try:
+                with urllib.request.urlopen(url, timeout=10) as resp:
+                    if resp.status == 200:
+                        print(f"  {label} edge is serving")
+                        del pending[label]
+            except (urllib.error.URLError, TimeoutError, ConnectionError):
+                pass
+        if origins_ok and not pending:
+            print("  origin servers are healthy\nReady.")
+            return
+        time.sleep(15)
+    sys.exit(f"Not ready after {timeout // 60} minutes: origins healthy={origins_ok}, edges waiting={list(pending)}")
+
+
+def cmd_deploy(_args) -> None:
+    # Bootstrapping needs an administrator, once per region. Later deploys skip
+    # regions that are already done (CDK checks), so re-running is harmless.
     account = boto3.client("sts").get_caller_identity()["Account"]
     for region in regions():
         cdk("bootstrap", f"aws://{account}/{region}")
-    extra = ["-c", f"github_repo={args.github_repo}"] if args.github_repo else []
-    cdk("deploy", "--all", "--require-approval", "never", *extra)
-    cmd_urls(args)
+    cdk("deploy", "--all", "--require-approval", "never")
+    cmd_urls(_args)
+    wait_until_ready()
 
 
 def cmd_destroy(_args) -> None:
@@ -238,15 +295,18 @@ def cmd_destroy(_args) -> None:
     except SystemExit:
         names = []
     cdk("destroy", "--all", "--force")
-    # Secrets Manager keeps deleted secrets for 7+ days and blocks reusing the
-    # name meanwhile; delete them for good so the next deploy works.
+    # If a secret was only scheduled for deletion (kept 7+ days, blocking its
+    # name), delete it for good so the next deploy works. A live secret is left alone.
     sm = boto3.client("secretsmanager", region_name=config.ORIGIN_REGION)
     for name in names:
         try:
-            sm.delete_secret(SecretId=name, ForceDeleteWithoutRecovery=True)
-            print(f"deleted secret {name}")
+            if "DeletedDate" in sm.describe_secret(SecretId=name):
+                sm.delete_secret(SecretId=name, ForceDeleteWithoutRecovery=True)
+                print(f"deleted secret {name}")
         except sm.exceptions.ResourceNotFoundException:
             pass
+    print("Done. If you changed config.py since deploying (removed an edge, the shield or the client),")
+    print("their old stacks are not in the app any more: delete them in the CloudFormation console.")
 
 
 def main() -> None:
@@ -266,9 +326,7 @@ def main() -> None:
     s = sub.add_parser("failover-demo")
     s.add_argument("--seconds", type=int, default=60)
     s.set_defaults(func=cmd_failover_demo)
-    s = sub.add_parser("deploy")
-    s.add_argument("--github-repo", help="owner/name: also create the GitHub Actions deploy role")
-    s.set_defaults(func=cmd_deploy)
+    sub.add_parser("deploy").set_defaults(func=cmd_deploy)
     sub.add_parser("destroy").set_defaults(func=cmd_destroy)
     args = p.parse_args()
     args.func(args)

@@ -47,16 +47,17 @@ This runs the exact boot scripts the AWS servers run, on the same operating syst
 
 ## 2. Deploy it to AWS
 
-You need an AWS account, the [AWS CLI](https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html)
+Use a separate AWS account just for this class if you can: the deploy tools can change anything in
+it. You need an administrator login for the first deploy, the [AWS CLI](https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html)
 signed in (`aws configure` or `aws sso login`), Node.js, and the CDK CLI (`npm install -g aws-cdk`).
 
 ```bash
 python tools/cdn_ops.py deploy
 ```
 
-This prepares every region for CDK the first time ("bootstrap"), then creates everything. It takes
-about 10 to 15 minutes and finishes by printing every address. Give the servers 2 to 3 more minutes to
-install nginx and pre-load their caches.
+This prepares every region for CDK the first time ("bootstrap"), then creates everything, then waits
+until every edge is really serving pages. It takes about 15 minutes and finishes with "Ready." and
+every address.
 
 **Cost:** roughly $3 a day while it is running (six small servers, a load balancer, public IP
 addresses). Shut it down when you are not demoing (step 4).
@@ -87,16 +88,22 @@ Response headers to point at: `X-Cache-Status` (edge HIT/MISS), `X-Served-By` (w
 python tools/cdn_ops.py destroy
 ```
 
-Deletes every stack and the two secrets (immediately, so the next deploy can reuse their names).
-If it fails on the Access stack, remove teammates from the `CdnDeployers`, `CdnOperators` and
-`CdnViewers` groups first.
+Deletes every stack and makes sure the two secrets are gone for good, so the next deploy can reuse
+their names. If it fails on the Access stack, remove teammates from the `CdnDeployers`,
+`CdnOperators` and `CdnViewers` groups first.
+
+Run `destroy` **before** removing an edge, the shield or the client from `config.py`. Otherwise their
+old stacks are no longer part of the app, keep running, and keep costing money. Afterwards, check
+CloudFormation in N. Virginia, N. California and Tokyo for anything left over.
 
 ## Team access
 
 After the first deploy, an account admin adds each teammate's IAM user to one group:
 
-- `CdnDeployers`: can deploy and change the stack, but only through the roles CDK created.
-- `CdnOperators`: can run the demo commands (purge, warm, bench, failover demo).
+- `CdnDeployers`: can deploy and change the stack, through the roles CDK created in our three
+  regions. Those roles can change anything there, so treat deployers as account admins.
+- `CdnOperators`: can run the demo commands (purge, warm, bench, failover demo). Those commands run
+  as root on our servers, so operators are effectively admins of the CDN servers.
 - `CdnViewers`: can look, not touch.
 
 ## Automatic deploys from GitHub
@@ -104,7 +111,9 @@ After the first deploy, an account admin adds each teammate's IAM user to one gr
 Every pull request is checked automatically (templates build, fast checks, the whole CDN in Docker).
 Deploying on every merge to `main` is ready but off. To turn it on:
 
-1. `python tools/cdn_ops.py deploy --github-repo OWNER/REPO` once from a laptop.
+1. Set `GITHUB_REPO = "OWNER/REPO"` in `config.py` and run `python tools/cdn_ops.py deploy` once from
+   a laptop. (If the AWS account already has a GitHub login provider, also set
+   `GITHUB_OIDC_PROVIDER_ARN`.)
 2. Copy the `GitHubDeployRoleArn` it prints into a repository variable named `AWS_DEPLOY_ROLE_ARN`
    (Settings > Secrets and variables > Actions > Variables).
 

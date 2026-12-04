@@ -128,13 +128,20 @@ class OriginStack(Stack):
             # not only when EC2 says the machine is down.
             health_checks=autoscaling.HealthChecks.with_additional_checks(
                 additional_types=[autoscaling.AdditionalHealthCheckType.ELB],
-                grace_period=Duration.minutes(3),
+                grace_period=Duration.minutes(5),
+            ),
+            # A changed boot script or website replaces servers one at a time,
+            # keeping one in service, instead of leaving the old version running.
+            update_policy=autoscaling.UpdatePolicy.rolling_update(
+                max_batch_size=1,
+                min_instances_in_service=instance_count - 1,
+                pause_time=Duration.minutes(5),
             ),
         )
 
         alb = elbv2.ApplicationLoadBalancer(self, "OriginAlb", vpc=vpc, internet_facing=True, security_group=alb_sg)
         listener = alb.add_listener("Http", port=80, open=False)
-        listener.add_targets(
+        target_group = listener.add_targets(
             "Origins",
             port=80,
             targets=[asg],
@@ -150,6 +157,7 @@ class OriginStack(Stack):
 
         self.origin_dns = alb.load_balancer_dns_name
         CfnOutput(self, "OriginUrl", value=f"http://{alb.load_balancer_dns_name}")
+        CfnOutput(self, "OriginTargetGroupArn", value=target_group.target_group_arn)
         CfnOutput(self, "OriginVerifySecretName", value=self.origin_verify_secret_name)
         CfnOutput(self, "CacheBypassKeyName", value=self.bypass_key_secret_name)
 
@@ -278,14 +286,28 @@ class AccessStack(Stack):
     CdnOperators  run the ops tool: purge, warm, benchmark, failover demo; read outputs
     CdnViewers    look, don't touch
 
-    With `-c github_repo=owner/name`, also creates a role GitHub Actions can use
-    to deploy from that repo's main branch, without storing AWS keys in GitHub.
+    With a GitHub repo (config.GITHUB_REPO), also creates a role GitHub Actions
+    can use to deploy from that repo's main branch, without storing AWS keys in GitHub.
+
+    Note: CDK's bootstrap roles can change anything in their region, so use a
+    dedicated AWS account for the class, and treat deployers as admins of it.
     """
 
-    def __init__(self, scope: Construct, construct_id: str, *, project_tag: str, github_repo: str | None = None, **kwargs) -> None:
+    def __init__(
+        self,
+        scope: Construct,
+        construct_id: str,
+        *,
+        project_tag: str,
+        regions: list[str],
+        github_repo: str | None = None,
+        github_oidc_provider_arn: str | None = None,
+        **kwargs,
+    ) -> None:
         super().__init__(scope, construct_id, **kwargs)
 
-        cdk_roles = f"arn:{self.partition}:iam::{self.account}:role/cdk-hnb659fds-*"
+        # Only CDK's roles in the regions this project uses.
+        cdk_roles = [f"arn:{self.partition}:iam::{self.account}:role/cdk-hnb659fds-*-{self.account}-{r}" for r in regions]
         read_stacks = iam.PolicyStatement(
             actions=[
                 "cloudformation:DescribeStacks",
@@ -299,9 +321,11 @@ class AccessStack(Stack):
         tagged = {"StringEquals": {"aws:ResourceTag/CdnProject": project_tag}}
 
         deployers = iam.Group(self, "Deployers", group_name="CdnDeployers")
-        deployers.add_to_policy(iam.PolicyStatement(actions=["sts:AssumeRole"], resources=[cdk_roles]))
+        deployers.add_to_policy(iam.PolicyStatement(actions=["sts:AssumeRole"], resources=cdk_roles))
         deployers.add_to_policy(read_stacks)
 
+        # Run Command runs any shell command as root on the tagged servers, so
+        # operators are effectively administrators of those servers.
         operators = iam.Group(self, "Operators", group_name="CdnOperators")
         operators.add_to_policy(read_stacks)
         operators.add_to_policy(
@@ -340,26 +364,38 @@ class AccessStack(Stack):
         viewers.add_to_policy(read_stacks)
 
         if github_repo:
-            provider = iam.OpenIdConnectProvider(
-                self,
-                "GitHubOidc",
-                url="https://token.actions.githubusercontent.com",
-                client_ids=["sts.amazonaws.com"],
-            )
+            # An AWS account can hold only one GitHub provider; reuse it if it exists.
+            if github_oidc_provider_arn:
+                provider = iam.OpenIdConnectProvider.from_open_id_connect_provider_arn(
+                    self, "GitHubOidc", github_oidc_provider_arn
+                )
+            else:
+                provider = iam.OpenIdConnectProvider(
+                    self,
+                    "GitHubOidc",
+                    url="https://token.actions.githubusercontent.com",
+                    client_ids=["sts.amazonaws.com"],
+                )
+            owner, _, repo = github_repo.partition("/")
             deploy_role = iam.Role(
                 self,
                 "GitHubDeployRole",
                 assumed_by=iam.WebIdentityPrincipal(
                     provider.open_id_connect_provider_arn,
                     conditions={
-                        "StringEquals": {
-                            "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
-                            "token.actions.githubusercontent.com:sub": f"repo:{github_repo}:ref:refs/heads/main",
-                        }
+                        "StringEquals": {"token.actions.githubusercontent.com:aud": "sts.amazonaws.com"},
+                        # Repos created after 15 July 2026 put owner and repo IDs in the
+                        # subject ("repo:owner@123/name@456:..."); older ones do not.
+                        "StringLike": {
+                            "token.actions.githubusercontent.com:sub": [
+                                f"repo:{owner}/{repo}:ref:refs/heads/main",
+                                f"repo:{owner}@*/{repo}@*:ref:refs/heads/main",
+                            ]
+                        },
                     },
                 ),
                 max_session_duration=Duration.hours(1),
             )
-            deploy_role.add_to_policy(iam.PolicyStatement(actions=["sts:AssumeRole"], resources=[cdk_roles]))
+            deploy_role.add_to_policy(iam.PolicyStatement(actions=["sts:AssumeRole"], resources=cdk_roles))
             deploy_role.add_to_policy(read_stacks)
             CfnOutput(self, "GitHubDeployRoleArn", value=deploy_role.role_arn)

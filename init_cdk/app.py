@@ -86,7 +86,9 @@ def build_app(app: App) -> App:
         app,
         "Access",
         project_tag=config.PROJECT_TAG,
-        github_repo=app.node.try_get_context("github_repo"),
+        regions=sorted({config.ORIGIN_REGION, config.CLIENT_REGION, *(e.region for e in config.EDGES)}),
+        github_repo=app.node.try_get_context("github_repo") or config.GITHUB_REPO,
+        github_oidc_provider_arn=config.GITHUB_OIDC_PROVIDER_ARN,
         env=env(config.ORIGIN_REGION),
     )
     return app

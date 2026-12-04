@@ -12,7 +12,8 @@ edge's web server fails to start (finding 1). On top of that, the origin was ope
 cache-bypass idea on the caching branch would let anyone drain the origin, and several to-do items
 had no code yet.
 
-All of it is fixed or built now, with 18 automatic tests.
+All of it is fixed or built now, with 21 automatic tests. A second, independent review (a different AI
+model) and an automatic security scan then checked the new code; their findings are at the end.
 
 ## Findings in the original code
 
@@ -54,14 +55,16 @@ a real secret, and the CDK's own `secret_name` helper produces a broken name acr
 
 Tested here:
 - The templates build for all six stacks (`cdk synth`).
-- 5 fast checks on the templates: origin reachable only from the load balancer, two origin servers
-  replaced on failed health checks, edges allowed to read their secrets, IMDSv2 everywhere, edges
-  pointing at the load balancer when the shield is off.
-- 13 checks on the whole CDN running locally in Amazon Linux 2023 containers, from the real boot
-  scripts: pre-cached pages HIT for the first visitor, the badge, query strings cannot force misses,
+- 6 fast checks on the templates: origin reachable only from the load balancer, two origin servers
+  replaced on failed health checks, edges allowed to read their secrets, IMDSv2 everywhere, GitHub
+  deploys accepted in both token formats, edges pointing at the load balancer when the shield is off.
+- 15 checks on the whole CDN running locally in Amazon Linux 2023 containers, from the real boot
+  scripts: every node (shield included) pre-caches at boot, pre-cached pages HIT for the first
+  visitor, the badge, query strings and odd spellings of a path cannot force misses, missing files
+  are not cached for long,
   bypass needs the key, shield and origin refuse outsiders, `/api/now` never cached, only GET/HEAD
   allowed, purging one path and purging everything, the shield fetching once for two edges, rate
-  limiting, one origin dying, and cached pages surviving a full origin outage.
+  limiting, one origin dying, and already-cached pages surviving a full origin outage.
 - The demo page at phone and computer width.
 
 Not tested, because there was no AWS account to deploy to: anything AWS runs itself, meaning the load
@@ -77,3 +80,24 @@ The first real deploy should be followed by `cdn_ops.py bench` and `failover-dem
   encrypted.
 - The shield has no backup of its own; turn shielding off if that matters more than origin load.
 - About $3 a day while deployed. Run `cdn_ops.py destroy` after each demo.
+
+## Second review
+
+After the build, a different AI model reviewed the new code without seeing this report, and an
+automatic security scan ran on the commit. What they found and what happened:
+
+| Finding | Done |
+| --- | --- |
+| The shield's own pre-caching was always refused, because it did not send the secret header. | **Fixed.** The shield's warm-up proves it is one of ours. Tests now wait for the shield to finish too. |
+| Missing files under `/assets/` were cached for a day, because the long cache lifetime was also sent on errors. | **Fixed.** Long lifetimes go on successful responses only; errors are cached for one minute. |
+| Different spellings of one path (`/assets//style.css`, `/assets/%73tyle.css`) were separate cache entries: another way to force misses. | **Fixed.** The cache key is nginx's cleaned-up path. Tested. |
+| A website or boot-script change left both running origin servers on the old version. | **Fixed.** Origin servers are replaced one at a time, keeping one in service. |
+| `deploy` reported success before the servers had finished starting. | **Fixed.** It now waits until both origin servers are healthy and every edge serves a page. |
+| GitHub deploys would be refused: repositories created after 15 July 2026 use a new sign-in token format. Also, an account can hold only one GitHub login provider. | **Fixed.** Both formats accepted (tested); an existing provider can be reused; the repo setting lives in `config.py` so a later deploy does not delete the role. |
+| `purge` and `warm` reported success even when a server failed. `bench --path` accepted values that could send the origin secret elsewhere. The speed test used a fixed secret file name. The failover demo could kill the only healthy origin. | **Fixed.** Failures exit with an error; paths must be plain site paths; a random temporary file is always cleaned up; the demo needs two healthy servers first and waits for recovery. |
+| nginx config files holding secrets were readable by any user on the server. | **Fixed.** Readable by root only. |
+| Deployers could use CDK roles in every region. | **Narrowed** to our three regions. CDK's roles are still administrators by design: use a dedicated AWS account. |
+| Operators can run any command as root on our servers. | **Documented.** Fixed-purpose Systems Manager documents would limit it; not worth it for a class project. |
+| The verification secret travels unencrypted between edges, shield and origin. | **Known limit.** HTTPS needs a domain name and certificates, the same next step as nearest-edge DNS routing. |
+| Destroying and recreating only the shield gives it a new IP that running edges do not know about. | **Documented.** Always deploy and destroy everything together (`cdn_ops.py`), which also replaces the edges. |
+| Removing an edge from `config.py` leaves its old stack running and billing. | **Documented** in the guide and printed by `destroy`. |
