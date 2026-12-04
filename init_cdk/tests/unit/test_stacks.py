@@ -59,7 +59,7 @@ def test_edges_in_other_regions_can_read_the_secrets(assembly):
     assert "secret:cdn-demo/origin-verify-??????" in resources
     assert "secret:cdn-demo/cache-bypass-key-??????" in resources
     boot = user_data_text(tpl)
-    assert 'get_secret \\"us-east-1\\" \\"cdn-demo/origin-verify\\"' in boot
+    assert "retry secret cdn-demo/origin-verify" in boot
 
 
 def test_every_server_requires_imdsv2(assembly):

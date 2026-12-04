@@ -15,7 +15,7 @@ had no code yet.
 
 All of it is fixed or built now. A second, independent review (a different AI model) and an automatic
 security scan then checked the new code; their findings are at the end. Finally the code was trimmed
-to what a class project needs (about 1,200 lines, down from 2,200), so the team can read and explain all of it.
+to what a class project needs (about 1,000 lines including tests, down from 2,200), so the team can read and explain all of it.
 
 ## Findings in the original code
 

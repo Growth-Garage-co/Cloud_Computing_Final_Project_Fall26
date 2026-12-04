@@ -82,7 +82,7 @@ def cmd_urls(_):
 
 
 def cmd_bypass_key(_):
-    print(secret(origin()["CacheBypassKeyName"]))
+    print(secret(config.BYPASS_KEY_SECRET))
 
 
 def cmd_purge(args):
@@ -112,7 +112,7 @@ def cmd_bench(args):
         "F=$(mktemp)",
         "trap 'rm -f \"$F\"' EXIT",
         f"aws secretsmanager get-secret-value --region {config.ORIGIN_REGION} "
-        f"--secret-id {o['OriginVerifySecretName']} --query SecretString --output text > \"$F\"",
+        f"--secret-id {config.ORIGIN_VERIFY_SECRET} --query SecretString --output text > \"$F\"",
         f"python3 /opt/cdn/benchmark.py {script} --header-file \"Origin (no CDN)=X-Origin-Verify:$F\" --runs {args.runs}",
     ]
     print(f"{args.runs} visits per target from {config.CLIENT_REGION}, path {args.path}\n")
@@ -124,7 +124,7 @@ def cmd_bench(args):
 
 def cmd_failover_demo(args):
     o = origin()
-    key = secret(o["OriginVerifySecretName"])
+    key = secret(config.ORIGIN_VERIFY_SECRET)
     health = boto3.client("elbv2", region_name=config.ORIGIN_REGION).describe_target_health(
         TargetGroupArn=o["OriginTargetGroupArn"]
     )["TargetHealthDescriptions"]
@@ -165,12 +165,10 @@ def cmd_deploy(_):
 
 
 def cmd_destroy(_):
-    o = origin()
-    names = [o["OriginVerifySecretName"], o["CacheBypassKeyName"]]
     cdk("destroy", "--all", "--force")
     # Deleted secrets can linger for 7 days and block their names; remove them for good.
     sm = boto3.client("secretsmanager", region_name=config.ORIGIN_REGION)
-    for name in names:
+    for name in [config.ORIGIN_VERIFY_SECRET, config.BYPASS_KEY_SECRET]:
         try:
             sm.delete_secret(SecretId=name, ForceDeleteWithoutRecovery=True)
         except sm.exceptions.ResourceNotFoundException:

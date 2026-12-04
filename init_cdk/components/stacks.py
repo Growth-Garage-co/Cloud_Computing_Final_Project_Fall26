@@ -1,12 +1,10 @@
-"""CloudFormation stacks for the CDN.
+"""The CloudFormation stacks.
 
-  OriginStack     load balancer + 2 origin servers in 2 zones (auto-replaced if one dies),
-                  plus the two secrets
-  CacheNodeStack  one nginx cache server: an edge (public) or the origin shield
-  ClientStack     a small machine that plays "a user in Japan" for speed tests
+  OriginStack     the two secrets, and 2 origin servers in 2 zones behind a load
+                  balancer (a server that fails its health check is replaced)
+  CacheNodeStack  one nginx cache server: an edge (faces visitors) or the shield
+  ClientStack     a small machine that plays "a user in Japan" for the speed test
 """
-
-from __future__ import annotations
 
 from pathlib import Path
 
@@ -15,7 +13,6 @@ from aws_cdk import (
     Duration,
     RemovalPolicy,
     Stack,
-    Tags,
     aws_autoscaling as autoscaling,
     aws_ec2 as ec2,
     aws_elasticloadbalancingv2 as elbv2,
@@ -24,255 +21,163 @@ from aws_cdk import (
 )
 from constructs import Construct
 
-from . import boot, nginx_conf
+import config
+
+from . import boot
 
 INSTANCE_TYPE = ec2.InstanceType.of(ec2.InstanceClass.T3, ec2.InstanceSize.MICRO)
-BENCHMARK_SCRIPT = Path(__file__).resolve().parent.parent / "tools" / "benchmark.py"
+LINUX = ec2.MachineImage.latest_amazon_linux2023()
+BENCHMARK_SCRIPT = Path(__file__).parent.parent / "tools" / "benchmark.py"
 
 
-def _public_vpc(scope: Construct, max_azs: int = 2) -> ec2.Vpc:
-    # Public subnets only: no NAT gateway (about $32/month each) is needed,
-    # because every server has a public IP for package installs.
+def public_vpc(scope: Construct, zones: int) -> ec2.Vpc:
+    # Public subnets only. No NAT gateway (about $32/month) is needed because
+    # every server has its own public IP.
     return ec2.Vpc(
         scope,
         "Vpc",
-        max_azs=max_azs,
+        max_azs=zones,
         nat_gateways=0,
-        subnet_configuration=[
-            ec2.SubnetConfiguration(name="public", subnet_type=ec2.SubnetType.PUBLIC, cidr_mask=24)
-        ],
+        subnet_configuration=[ec2.SubnetConfiguration(name="public", subnet_type=ec2.SubnetType.PUBLIC)],
     )
 
 
-def _instance_role(scope: Construct, secrets: list[secretsmanager.ISecret]) -> iam.Role:
-    # SSM: lets the team run commands (purge, warm, benchmark) without SSH or
-    # open port 22. Secret read is limited to exactly the secrets this node needs.
+def server_role(scope: Stack, secret_names: list[str]) -> iam.Role:
+    """Each server may be managed through Systems Manager (no SSH needed) and
+    read exactly the secrets it needs, nothing else."""
     role = iam.Role(
         scope,
-        "InstanceRole",
+        "ServerRole",
         assumed_by=iam.ServicePrincipal("ec2.amazonaws.com"),
         managed_policies=[iam.ManagedPolicy.from_aws_managed_policy_name("AmazonSSMManagedInstanceCore")],
     )
-    for secret in secrets:
-        # grant_read matches the random suffix AWS adds to secret ARNs.
-        secret.grant_read(role)
+    role.add_to_policy(
+        iam.PolicyStatement(
+            actions=["secretsmanager:GetSecretValue"],
+            # AWS adds a random 6-character suffix to every secret's ARN.
+            resources=[
+                f"arn:{scope.partition}:secretsmanager:{config.ORIGIN_REGION}:{scope.account}:secret:{name}-??????"
+                for name in secret_names
+            ],
+        )
+    )
     return role
 
 
 class OriginStack(Stack):
-    def __init__(
-        self, scope: Construct, construct_id: str, *, project_tag: str, instance_count: int = 2, **kwargs
-    ) -> None:
+    def __init__(self, scope: Construct, construct_id: str, **kwargs) -> None:
         super().__init__(scope, construct_id, **kwargs)
-        Tags.of(self).add("CdnRole", "origin")
 
-        secret_options = dict(
-            generate_secret_string=secretsmanager.SecretStringGenerator(
-                exclude_punctuation=True, password_length=40
-            ),
-            removal_policy=RemovalPolicy.DESTROY,
-        )
-        # Fixed names: edges in other regions look the secrets up by name.
-        # Secret.secret_name renders a broken expression across regions, so
-        # these plain strings are passed around instead.
-        # `tools/cdn_ops.py destroy` force-deletes the secrets so a redeploy can reuse the names.
-        self.origin_verify_secret_name = f"{project_tag}/origin-verify"
-        self.bypass_key_secret_name = f"{project_tag}/cache-bypass-key"
-        self.origin_verify_secret = secretsmanager.Secret(
-            self,
-            "OriginVerifySecret",
-            secret_name=self.origin_verify_secret_name,
-            description="Header value that proves a request came through the CDN",
-            **secret_options,
-        )
-        self.bypass_key_secret = secretsmanager.Secret(
-            self,
-            "CacheBypassKey",
-            secret_name=self.bypass_key_secret_name,
-            description="Send as X-Cache-Bypass to force a cache miss (team testing only)",
-            **secret_options,
-        )
+        for logical_id, name in [("OriginVerify", config.ORIGIN_VERIFY_SECRET), ("BypassKey", config.BYPASS_KEY_SECRET)]:
+            secretsmanager.Secret(
+                self,
+                logical_id,
+                secret_name=name,
+                generate_secret_string=secretsmanager.SecretStringGenerator(exclude_punctuation=True, password_length=40),
+                removal_policy=RemovalPolicy.DESTROY,
+            )
 
-        vpc = _public_vpc(self)
-
+        vpc = public_vpc(self, zones=2)
         alb_sg = ec2.SecurityGroup(self, "AlbSg", vpc=vpc, description="Origin load balancer: HTTP from anywhere")
-        alb_sg.add_ingress_rule(ec2.Peer.any_ipv4(), ec2.Port.tcp(80), "HTTP")
-        # No ingress here: the load balancer target registration below adds the
-        # one rule needed (HTTP from the load balancer only).
-        origin_sg = ec2.SecurityGroup(
-            self, "OriginSg", vpc=vpc, description="Origin servers: HTTP from the load balancer only"
-        )
+        alb_sg.add_ingress_rule(ec2.Peer.any_ipv4(), ec2.Port.tcp(80))
+        # No rules here: connecting the load balancer below allows HTTP from it, and only from it.
+        server_sg = ec2.SecurityGroup(self, "OriginSg", vpc=vpc, description="Origin servers: HTTP from the load balancer")
 
-        launch_template = ec2.LaunchTemplate(
-            self,
-            "OriginLaunchTemplate",
-            instance_type=INSTANCE_TYPE,
-            machine_image=ec2.MachineImage.latest_amazon_linux2023(),
-            role=_instance_role(self, [self.origin_verify_secret]),
-            security_group=origin_sg,
-            associate_public_ip_address=True,
-            require_imdsv2=True,
-            user_data=boot.origin_user_data(self.region, self.origin_verify_secret_name),
-        )
-
-        asg = autoscaling.AutoScalingGroup(
+        servers = autoscaling.AutoScalingGroup(
             self,
             "OriginServers",
             vpc=vpc,
-            vpc_subnets=ec2.SubnetSelection(subnet_type=ec2.SubnetType.PUBLIC),
-            launch_template=launch_template,
-            min_capacity=instance_count,
-            max_capacity=instance_count,
-            # Replace an instance when the load balancer says it is unhealthy,
-            # not only when EC2 says the machine is down.
-            health_checks=autoscaling.HealthChecks.with_additional_checks(
-                additional_types=[autoscaling.AdditionalHealthCheckType.ELB],
-                grace_period=Duration.minutes(5),
+            launch_template=ec2.LaunchTemplate(
+                self,
+                "OriginLaunchTemplate",
+                instance_type=INSTANCE_TYPE,
+                machine_image=LINUX,
+                role=server_role(self, [config.ORIGIN_VERIFY_SECRET]),
+                security_group=server_sg,
+                associate_public_ip_address=True,
+                require_imdsv2=True,
+                user_data=boot.origin_user_data(),
             ),
-            # A changed boot script or website replaces servers one at a time,
-            # keeping one in service, instead of leaving the old version running.
+            min_capacity=config.ORIGIN_INSTANCE_COUNT,
+            max_capacity=config.ORIGIN_INSTANCE_COUNT,
+            # Replace a server when the load balancer finds it unhealthy, not
+            # only when the machine itself is down.
+            health_checks=autoscaling.HealthChecks.with_additional_checks(
+                additional_types=[autoscaling.AdditionalHealthCheckType.ELB], grace_period=Duration.minutes(5)
+            ),
+            # After a change, replace servers one at a time, so one keeps serving.
             update_policy=autoscaling.UpdatePolicy.rolling_update(
                 max_batch_size=1,
-                min_instances_in_service=instance_count - 1,
-                pause_time=Duration.minutes(5),
+                min_instances_in_service=config.ORIGIN_INSTANCE_COUNT - 1,
+                pause_time=Duration.minutes(5),  # time for a new server to boot
             ),
         )
 
         alb = elbv2.ApplicationLoadBalancer(self, "OriginAlb", vpc=vpc, internet_facing=True, security_group=alb_sg)
-        listener = alb.add_listener("Http", port=80, open=False)
-        target_group = listener.add_targets(
+        targets = alb.add_listener("Http", port=80, open=False).add_targets(
             "Origins",
             port=80,
-            targets=[asg],
+            targets=[servers],
             deregistration_delay=Duration.seconds(10),
-            health_check=elbv2.HealthCheck(
-                path="/healthz",
-                interval=Duration.seconds(10),
-                timeout=Duration.seconds(5),
-                healthy_threshold_count=2,
-                unhealthy_threshold_count=2,
-            ),
+            health_check=elbv2.HealthCheck(path="/healthz", interval=Duration.seconds(10), healthy_threshold_count=2),
         )
 
-        self.origin_dns = alb.load_balancer_dns_name
-        CfnOutput(self, "OriginUrl", value=f"http://{alb.load_balancer_dns_name}")
-        CfnOutput(self, "OriginTargetGroupArn", value=target_group.target_group_arn)
-        CfnOutput(self, "OriginVerifySecretName", value=self.origin_verify_secret_name)
-        CfnOutput(self, "CacheBypassKeyName", value=self.bypass_key_secret_name)
+        self.dns_name = alb.load_balancer_dns_name
+        CfnOutput(self, "OriginUrl", value=f"http://{self.dns_name}")
+        CfnOutput(self, "OriginTargetGroupArn", value=targets.target_group_arn)
 
 
 class CacheNodeStack(Stack):
-    """An nginx caching server. role="edge" faces users; role="shield" sits next to the origin."""
-
-    def __init__(
-        self,
-        scope: Construct,
-        construct_id: str,
-        *,
-        role: str,
-        label: str,
-        upstream_host: str,
-        upstream_is_hostname: bool,
-        secret_region: str,
-        origin_verify_secret: secretsmanager.ISecret,
-        origin_verify_secret_name: str,
-        bypass_key_secret: secretsmanager.ISecret,
-        bypass_key_secret_name: str,
-        warm_paths: list[str],
-        fallback_ttl: str = "10m",
-        rate_limit_per_second: int = 20,
-        rate_limit_burst: int = 40,
-        **kwargs,
-    ) -> None:
+    def __init__(self, scope: Construct, construct_id: str, *, role: str, label: str, upstream_host: str, **kwargs) -> None:
         super().__init__(scope, construct_id, **kwargs)
-        Tags.of(self).add("CdnRole", role)
 
-        vpc = _public_vpc(self, max_azs=1)
-        sg = ec2.SecurityGroup(self, "Sg", vpc=vpc, description=f"CDN {role} node: HTTP")
-        # The shield is protected by the secret header (it rejects anything
-        # that is not one of our edges), so port 80 can stay open.
-        sg.add_ingress_rule(ec2.Peer.any_ipv4(), ec2.Port.tcp(80), "HTTP")
+        vpc = public_vpc(self, zones=1)
+        # Open to everyone: edges serve visitors, and the shield rejects anything
+        # without the secret header.
+        sg = ec2.SecurityGroup(self, "Sg", vpc=vpc, description=f"CDN {role}: HTTP")
+        sg.add_ingress_rule(ec2.Peer.any_ipv4(), ec2.Port.tcp(80))
 
-        settings = nginx_conf.CacheNodeSettings(
-            role=role,
-            label=label,
-            upstream_host=upstream_host,
-            upstream_is_hostname=upstream_is_hostname,
-            fallback_ttl=fallback_ttl,
-            rate_limit_per_second=rate_limit_per_second,
-            rate_limit_burst=rate_limit_burst,
-        )
-        instance = ec2.Instance(
+        server = ec2.Instance(
             self,
             "Server",
             vpc=vpc,
-            vpc_subnets=ec2.SubnetSelection(subnet_type=ec2.SubnetType.PUBLIC),
             security_group=sg,
             instance_type=INSTANCE_TYPE,
-            machine_image=ec2.MachineImage.latest_amazon_linux2023(),
-            role=_instance_role(self, [origin_verify_secret, bypass_key_secret]),
+            machine_image=LINUX,
+            role=server_role(self, [config.ORIGIN_VERIFY_SECRET, config.BYPASS_KEY_SECRET]),
             require_imdsv2=True,
-            user_data=boot.cache_node_user_data(
-                settings,
-                secret_region,
-                origin_verify_secret_name,
-                bypass_key_secret_name,
-                warm_paths,
-            ),
-            # A changed boot script only takes effect on a new instance.
-            user_data_causes_replacement=True,
+            user_data=boot.cache_node_user_data(role, label, upstream_host),
+            user_data_causes_replacement=True,  # a changed boot script needs a new server
         )
 
         if role == "shield":
-            # Edges have the shield's address written into their config, so it
-            # must never change: give it a fixed (Elastic) IP.
-            eip = ec2.CfnEIP(self, "Eip", domain="vpc")
-            ec2.CfnEIPAssociation(self, "EipAssociation", allocation_id=eip.attr_allocation_id, instance_id=instance.instance_id)
+            # Edges have the shield's address in their config, so it must never
+            # change: give it a fixed (Elastic) IP.
+            eip = ec2.CfnEIP(self, "Eip", instance_id=server.instance_id)
             self.public_ip = eip.attr_public_ip
         else:
-            self.public_ip = instance.instance_public_ip
+            self.public_ip = server.instance_public_ip
 
         CfnOutput(self, "Url", value=f"http://{self.public_ip}")
-        CfnOutput(self, "InstanceId", value=instance.instance_id)
+        CfnOutput(self, "InstanceId", value=server.instance_id)
 
 
 class ClientStack(Stack):
-    """A machine in another country that plays "a user there" for speed tests."""
-
-    def __init__(
-        self,
-        scope: Construct,
-        construct_id: str,
-        *,
-        secret_region: str,
-        origin_verify_secret: secretsmanager.ISecret,
-        **kwargs,
-    ) -> None:
+    def __init__(self, scope: Construct, construct_id: str, **kwargs) -> None:
         super().__init__(scope, construct_id, **kwargs)
-        Tags.of(self).add("CdnRole", "client")
 
-        vpc = _public_vpc(self, max_azs=1)
-        sg = ec2.SecurityGroup(self, "Sg", vpc=vpc, description="Benchmark client: no inbound traffic")
-
-        user_data = ec2.UserData.for_linux()
-        user_data.add_commands(
-            "mkdir -p /opt/cdn",
-            boot._heredoc("/opt/cdn/benchmark.py", BENCHMARK_SCRIPT.read_text(), marker="BENCH_EOF"),
-            "chmod +x /opt/cdn/benchmark.py",
-        )
-        instance = ec2.Instance(
+        vpc = public_vpc(self, zones=1)
+        client = ec2.Instance(
             self,
             "Client",
             vpc=vpc,
-            vpc_subnets=ec2.SubnetSelection(subnet_type=ec2.SubnetType.PUBLIC),
-            security_group=sg,
+            security_group=ec2.SecurityGroup(self, "Sg", vpc=vpc, description="Benchmark client: no inbound"),
             instance_type=INSTANCE_TYPE,
-            machine_image=ec2.MachineImage.latest_amazon_linux2023(),
-            # It reads the origin secret so it can measure the origin directly
-            # (the "without CDN" side of the demo).
-            role=_instance_role(self, [origin_verify_secret]),
+            machine_image=LINUX,
+            # Reads the origin secret to measure the origin directly ("without the CDN").
+            role=server_role(self, [config.ORIGIN_VERIFY_SECRET]),
             require_imdsv2=True,
-            user_data=user_data,
+            user_data=boot.client_user_data(BENCHMARK_SCRIPT.read_text()),
             user_data_causes_replacement=True,
         )
-        CfnOutput(self, "InstanceId", value=instance.instance_id)
+        CfnOutput(self, "InstanceId", value=client.instance_id)
