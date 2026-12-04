@@ -1,0 +1,67 @@
+# Deploys the CDN to AWS when main changes, or from the Actions tab ("Run workflow").
+#
+# Off until you opt in. One-time setup:
+#   1. From a laptop: python tools/cdn_ops.py deploy --github-repo OWNER/REPO
+#      (bootstraps every region and creates a role GitHub may use; no AWS keys
+#      are stored in GitHub)
+#   2. Copy the GitHubDeployRoleArn output into a repository variable named
+#      AWS_DEPLOY_ROLE_ARN (Settings > Secrets and variables > Actions > Variables).
+name: Deploy CDN
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "init_cdk/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: vars.AWS_DEPLOY_ROLE_ARN != ''
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: init_cdk
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node.js for the CDK CLI
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
+      - name: Install tools
+        run: |
+          npm install --global aws-cdk@2
+          python -m pip install -r requirements.txt -r requirements-dev.txt
+
+      - name: Sign in to AWS (short-lived, no stored keys)
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: us-east-1
+
+      - name: Fast checks
+        run: python -m pytest -m "not docker"
+
+      - name: Deploy every stack
+        run: cdk deploy --all --require-approval never -c github_repo=${{ github.repository }}
+
+      - name: Show the addresses
+        run: python tools/cdn_ops.py urls

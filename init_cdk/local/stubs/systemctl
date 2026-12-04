@@ -1,0 +1,3 @@
+#!/bin/bash
+# No systemd in a container; the entrypoint starts nginx instead.
+echo "systemctl $* (skipped locally)"

@@ -1,0 +1,55 @@
+# The whole CDN on one computer, running the real EC2 boot scripts.
+#   python local/render.py
+#   docker compose -f local/docker-compose.yml up --build
+# Then open http://localhost:8081 (West edge) or http://localhost:8082 (Tokyo edge).
+name: cdn-local
+
+x-node: &node
+  build: .
+  environment:
+    LOCAL_ORIGIN_VERIFY: local-origin-verify-secret
+    LOCAL_BYPASS_KEY: local-bypass-key
+
+services:
+  origin:
+    <<: *node
+    # Two origin servers, like the auto scaling group on AWS. The name
+    # "origin" resolves to both, standing in for the load balancer.
+    deploy:
+      replicas: 2
+    cap_add: [NET_ADMIN]
+    environment:
+      LOCAL_ORIGIN_VERIFY: local-origin-verify-secret
+      LOCAL_BYPASS_KEY: local-bypass-key
+      DELAY_MS: "100"   # the origin is "far away"
+    volumes: ["./build/origin.sh:/boot/userdata.sh:ro"]
+    networks: [cdn]
+
+  shield:
+    <<: *node
+    volumes: ["./build/shield.sh:/boot/userdata.sh:ro"]
+    ports: ["8090:80"]
+    networks:
+      cdn:
+        ipv4_address: 172.30.0.20
+    depends_on: [origin]
+
+  edge-west:
+    <<: *node
+    volumes: ["./build/edge-west.sh:/boot/userdata.sh:ro"]
+    ports: ["8081:80"]
+    networks: [cdn]
+    depends_on: [shield]
+
+  edge-tokyo:
+    <<: *node
+    volumes: ["./build/edge-tokyo.sh:/boot/userdata.sh:ro"]
+    ports: ["8082:80"]
+    networks: [cdn]
+    depends_on: [shield]
+
+networks:
+  cdn:
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24

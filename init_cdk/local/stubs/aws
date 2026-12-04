@@ -1,0 +1,12 @@
+#!/bin/bash
+# Stand-in for the AWS CLI: returns the local test secrets by ARN.
+id=""
+while [ $# -gt 0 ]; do
+  [ "$1" = "--secret-id" ] && id="$2"
+  shift
+done
+case "$(echo "$id" | tr 'A-Z' 'a-z')" in
+  *verify*) echo "$LOCAL_ORIGIN_VERIFY" ;;
+  *bypass*) echo "$LOCAL_BYPASS_KEY" ;;
+  *) echo "unknown secret $id" >&2; exit 1 ;;
+esac
