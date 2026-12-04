@@ -4,12 +4,14 @@ on:
   pull_request:
     branches:
       - main
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
   build:
+    name: Build templates and fast checks
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -36,4 +38,7 @@ jobs:
         run: python -m pip install -r requirements.txt -r requirements-dev.txt
 
       - name: Synthesize CloudFormation
-        run: cdk synth
+        run: cdk synth --quiet
+
+      - name: Fast checks
+        run: python -m pytest
