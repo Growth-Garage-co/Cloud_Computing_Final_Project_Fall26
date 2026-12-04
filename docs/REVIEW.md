@@ -12,7 +12,7 @@ edge's web server fails to start (finding 1). On top of that, the origin was ope
 cache-bypass idea on the caching branch would let anyone drain the origin, and several to-do items
 had no code yet.
 
-All of it is fixed or built now, with 21 automatic tests. A second, independent review (a different AI
+All of it is fixed or built now, with 22 automatic tests. A second, independent review (a different AI
 model) and an automatic security scan then checked the new code; their findings are at the end.
 
 ## Findings in the original code
@@ -58,9 +58,10 @@ Tested here:
 - 6 fast checks on the templates: origin reachable only from the load balancer, two origin servers
   replaced on failed health checks, edges allowed to read their secrets, IMDSv2 everywhere, GitHub
   deploys accepted in both token formats, edges pointing at the load balancer when the shield is off.
-- 15 checks on the whole CDN running locally in Amazon Linux 2023 containers, from the real boot
+- 16 checks on the whole CDN running locally in Amazon Linux 2023 containers, from the real boot
   scripts: every node (shield included) pre-caches at boot, pre-cached pages HIT for the first
-  visitor, the badge, query strings and odd spellings of a path cannot force misses, missing files
+  visitor, the badge, query strings and odd spellings of a path cannot force misses, the origin receives the
+  same cleaned-up path the cache is keyed on, missing files
   are not cached for long,
   bypass needs the key, shield and origin refuse outsiders, `/api/now` never cached, only GET/HEAD
   allowed, purging one path and purging everything, the shield fetching once for two edges, rate
@@ -101,3 +102,6 @@ automatic security scan ran on the commit. What they found and what happened:
 | The verification secret travels unencrypted between edges, shield and origin. | **Known limit.** HTTPS needs a domain name and certificates, the same next step as nearest-edge DNS routing. |
 | Destroying and recreating only the shield gives it a new IP that running edges do not know about. | **Documented.** Always deploy and destroy everything together (`cdn_ops.py`), which also replaces the edges. |
 | Removing an edge from `config.py` leaves its old stack running and billing. | **Documented** in the guide and printed by `destroy`. |
+| The cache was keyed on the cleaned-up path while the origin received the raw spelling. | **Fixed.** Both use the cleaned-up path with the query removed. Tested against the origin's own log. |
+| When an origin server died, the shield waited 15 seconds on it, as long as the edge waited for the shield, so the visitor got an error instead of a retry. | **Fixed.** The shield gives up after 8 seconds and retries the other server; edges wait 20. |
+| The GitHub role accepts any owner and repo ID in the new token format. | **Accepted trade-off.** It is as strict as the older format GitHub used until July 2026. Pin the numeric IDs in `stacks.py` once the final repository is chosen. |

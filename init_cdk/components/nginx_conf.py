@@ -117,6 +117,11 @@ def cache_node_conf(s: CacheNodeSettings) -> str:
         upstream_server = f"server {s.upstream_host}:80;"
         resolver = ""
 
+    # Timeouts are tiered so a retry happens before the layer in front gives up.
+    # The node that talks to the origin load balancer waits 8s, then tries
+    # another origin server; an edge behind the shield waits 20s for that.
+    read_timeout = "8s" if s.upstream_is_hostname else "20s"
+
     rate_limit_zone = (
         f"    limit_req_zone $binary_remote_addr zone=per_ip:10m rate={s.rate_limit_per_second}r/s;\n"
         "    limit_req_status 429;\n"
@@ -166,17 +171,11 @@ http {"""
         + _COMMON_HTTP
         + rf"""
     log_format cdn '$remote_addr [$time_local] "$request" $status $body_bytes_sent '
-                   'cache=$upstream_cache_status rt=$request_time urt=$upstream_response_time';
+                   'cache=$upstream_cache_status rt=$request_time urt=$upstream_response_time '
+                   'upstream=$upstream_addr upstream_status=$upstream_status';
     access_log /var/log/nginx/access.log cdn;
 
     proxy_cache_path {CACHE_DIR} levels=1:2 keys_zone=cdn_cache:10m max_size=1g inactive=60m use_temp_path=off;
-
-    # Query strings are dropped from the request to the origin, and the cache
-    # key is nginx's cleaned-up path ($uri: decoded, "//" and "/./" merged), so
-    # neither "/?x=1", "/?x=2", ... nor "/%69ndex.html" can force extra misses.
-    map $request_uri $path_only {{
-        "~^(?<p>[^?]*)" $p;
-    }}
 
     # Forcing a cache miss needs the team's secret key, not just any header.
     map $http_x_cache_bypass $cache_bypass {{
@@ -205,13 +204,21 @@ http {"""
         location / {{
 {verify_check}{rate_limit}            limit_except GET HEAD {{ deny all; }}
 
-            proxy_pass         http://cdn_upstream$path_only;
+            # The cache key and the request upstream both use nginx's cleaned-up
+            # path ($uri: decoded, "//" "/./" "/../" resolved, re-escaped when sent)
+            # with the query string removed. So "/?x=1", "/?x=2", ... and
+            # "/%69ndex.html" cannot force extra misses, and what is cached under
+            # a key is exactly what the upstream returned for that key.
+            set $args "";
+            proxy_pass         http://cdn_upstream/;
             proxy_http_version 1.1;
             proxy_set_header   Connection "";
             proxy_set_header   X-Origin-Verify "__ORIGIN_VERIFY__";
             proxy_set_header   Accept-Encoding "";
             proxy_connect_timeout 3s;
-            proxy_read_timeout    15s;
+            proxy_read_timeout    {read_timeout};
+            proxy_next_upstream   error timeout http_502 http_503 http_504;
+            proxy_next_upstream_tries 2;
 
             proxy_cache            cdn_cache;
             proxy_cache_key        $uri;
